@@ -53,7 +53,7 @@ file_handler.setFormatter(logging.Formatter(
 ))
 
 console_handler = logging.StreamHandler(sys.stdout)
-console_handler.setLevel(logging.WARNING)
+console_handler.setLevel(log_level)
 console_handler.setFormatter(logging.Formatter(
     "%(asctime)s - %(levelname)s - %(message)s"
 ))
@@ -62,9 +62,15 @@ logging.basicConfig(
     level=log_level,
     handlers=[file_handler, console_handler],
 )
+# httpx writes full request URLs at INFO, including the Telegram bot token.
+# Never let that reach bot.log or docker logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 BOT_USERNAME = None
+PROJECT_DIR = Path(__file__).resolve().parent
+STATIC_DIR = Path(os.environ.get("STATIC_DIR") or (PROJECT_DIR / "Static content"))
 
 
 def escape(s: str) -> str:
@@ -111,8 +117,8 @@ async def build_and_publish(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         "ali.click": "AliExpress",
     }
     store_logos = {
-        "aliexpress.ru": "D:/Projects/gpc_bot/Static content/1280px_Aliexpress_logo.svg.png",
-        "ali.click": "D:/Projects/gpc_bot/Static content/1280px_Aliexpress_logo.svg.png",
+        "aliexpress.ru": str(STATIC_DIR / "1280px_Aliexpress_logo.svg.png"),
+        "ali.click": str(STATIC_DIR / "1280px_Aliexpress_logo.svg.png"),
     }
     store_name = store_names.get(domain, domain)
     store_logo = store_logos.get(domain)
@@ -438,7 +444,7 @@ def main() -> None:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
 
-    app = (
+    builder = (
         ApplicationBuilder()
         .token(config.BOT_TOKEN)
         .connect_timeout(30.0)
@@ -450,8 +456,11 @@ def main() -> None:
         .get_updates_write_timeout(30.0)
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
-        .build()
     )
+    telegram_proxy = os.environ.get("TELEGRAM_PROXY", "").strip()
+    if telegram_proxy:
+        builder = builder.proxy(telegram_proxy).get_updates_proxy(telegram_proxy)
+    app = builder.build()
     log.info("Бот стартует. чат=%s канал=%s", config.CHAT_ID, config.CHANNEL_ID)
 
     app.add_handler(CommandHandler("start", start_handler))

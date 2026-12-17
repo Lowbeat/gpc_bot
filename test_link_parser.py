@@ -1,6 +1,15 @@
 """Unit tests for link_parser and bot functions."""
 import pytest
-from link_parser import extract_url, is_domain_allowed, _load_allowed_domains
+from link_parser import (
+    extract_url,
+    is_domain_allowed,
+    _load_allowed_domains,
+    _parse_proxy,
+    _httpx_proxy_url,
+    _playwright_proxy,
+    _browser_headless,
+    _parse_ozon_html,
+)
 
 
 def test_extract_url_basic():
@@ -65,6 +74,90 @@ def test_is_domain_allowed_case_insensitive():
     """Test domain check is case insensitive."""
     assert is_domain_allowed("https://WWW.WILDBERRIES.RU/catalog/123") is True
     assert is_domain_allowed("https://Market.Yandex.Ru/card/123") is True
+
+
+def test_parse_proxy_url():
+    assert _parse_proxy("http://user:p%40ss@1.2.3.4:8080") == (
+        "http://1.2.3.4:8080",
+        "user",
+        "p@ss",
+    )
+
+
+def test_parse_proxy_host_port_user_pass():
+    assert _parse_proxy("1.2.3.4:8080:user:pass") == (
+        "http://1.2.3.4:8080",
+        "user",
+        "pass",
+    )
+
+
+def test_httpx_proxy_url_normalized(monkeypatch):
+    monkeypatch.setenv("MARKETPLACE_PROXY", "1.2.3.4:8080:user:p@ss")
+    assert _httpx_proxy_url() == "http://user:p%40ss@1.2.3.4:8080"
+
+
+def test_playwright_proxy_dict(monkeypatch):
+    monkeypatch.setenv("MARKETPLACE_PROXY", "socks5://user:pass@host:1080")
+    assert _playwright_proxy() == {
+        "server": "socks5://host:1080",
+        "username": "user",
+        "password": "pass",
+    }
+
+
+def test_playwright_proxy_absent(monkeypatch):
+    monkeypatch.delenv("MARKETPLACE_PROXY", raising=False)
+    assert _playwright_proxy() is None
+    assert _httpx_proxy_url() is None
+
+
+def test_browser_headless_env(monkeypatch):
+    monkeypatch.delenv("PLAYWRIGHT_HEADLESS", raising=False)
+    assert _browser_headless() is True
+    monkeypatch.setenv("PLAYWRIGHT_HEADLESS", "false")
+    assert _browser_headless() is False
+    monkeypatch.setenv("PLAYWRIGHT_HEADLESS", "0")
+    assert _browser_headless() is False
+
+
+def test_parse_ozon_html_jsonld_and_price_state():
+    html_content = """
+    <html><body>
+      <h1>Fallback heading</h1>
+      <div id="state-webPrice-1-default-1"
+           data-state='{"cardPrice":"3 520 ₽","price":"3 911 ₽","originalPrice":"16 388 ₽"}'></div>
+      <script type="application/ld+json">
+        {"@type":"Product","name":"Real Ozon Title",
+         "image":["https://ir.ozone.ru/s3/multimedia-f/6686467215.jpg"],
+         "offers":{"@type":"Offer","price":"3911"}}
+      </script>
+    </body></html>
+    """
+    result = _parse_ozon_html(html_content, "https://ozon.ru/t/test")
+    assert result["title"] == "Real Ozon Title"
+    assert result["price"] == "3520 (3911)"
+    assert result["image"] == "https://ir.ozone.ru/s3/multimedia-f/6686467215.jpg"
+    assert result["domain"] == "ozon.ru"
+
+
+def test_parse_ozon_html_fallback_to_h1_and_og_image():
+    html_content = """
+    <html><head>
+      <meta property="og:image" content="https://ir.ozone.ru/s3/multimedia-f/c600/6686467215.jpg">
+      <meta property="og:title" content="OG title">
+    </head><body>
+      <h1>Heading title</h1>
+    </body></html>
+    """
+    result = _parse_ozon_html(html_content, "https://ozon.ru/t/test")
+    assert result["title"] == "Heading title"
+    assert result["price"] is None
+    assert result["image"] == "https://ir.ozone.ru/s3/multimedia-f/6686467215.jpg"
+
+
+def test_parse_ozon_html_captcha_page_returns_none():
+    assert _parse_ozon_html("<html><body>captcha</body></html>", "https://ozon.ru/t/test") is None
 
 
 if __name__ == "__main__":

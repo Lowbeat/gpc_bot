@@ -1,7 +1,7 @@
 python-telegram-bot==21.7
-httpx
+httpx[socks]
 beautifulsoup4
-playwright
+playwright==1.65.2
 pytest
 pytest-asyncio
 aiofiles
