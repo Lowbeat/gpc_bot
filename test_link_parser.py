@@ -9,6 +9,7 @@ from link_parser import (
     _playwright_proxy,
     _browser_headless,
     _parse_ozon_html,
+    _is_ozon_product_url,
 )
 
 
@@ -158,6 +159,15 @@ def test_parse_ozon_html_fallback_to_h1_and_og_image():
 
 def test_parse_ozon_html_captcha_page_returns_none():
     assert _parse_ozon_html("<html><body>captcha</body></html>", "https://ozon.ru/t/test") is None
+
+
+def test_is_ozon_product_url():
+    assert _is_ozon_product_url("https://www.ozon.ru/product/foo-123/") is True
+    assert _is_ozon_product_url("https://www.ozon.ru/product/123/?sh=abc") is True
+    assert _is_ozon_product_url(
+        "https://www.ozon.ru/search/?text=Холст&product_id=6114965509"
+    ) is False
+    assert _is_ozon_product_url("https://www.ozon.ru/category/holst/") is False
 
 
 if __name__ == "__main__":
