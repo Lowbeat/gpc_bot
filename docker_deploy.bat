@@ -32,7 +32,7 @@ if errorlevel 1 (
         echo Docker не запущен. Запускаю Docker Desktop...
         start "" "%ProgramFiles%\Docker\Docker\Docker Desktop.exe"
         for /l %%I in (1,1,90) do (
-            timeout /t 2 /nobreak >nul
+            ping -n 3 127.0.0.1 >nul
             "%DOCKER%" info >nul 2>&1 && goto :docker_ready
         )
     )
@@ -86,7 +86,7 @@ if errorlevel 1 (
 )
 
 echo [4/4] Статус и последние логи:
-timeout /t 6 /nobreak >nul
+ping -n 7 127.0.0.1 >nul
 "%DOCKER%" compose ps
 "%DOCKER%" compose logs --tail=40
 
