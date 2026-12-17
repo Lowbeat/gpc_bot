@@ -417,7 +417,7 @@ async def fetch_page(url: str) -> dict:
             return cdp_result
         # Browser failed (blocked/captcha) - no direct HTTP fallback for Ozon
         raise ConnectionError(
-            "Ozon: не удалось открыть карточку (VPN/защита от ботов/капча). "
+            "Ozon: не удалось открыть карточку (капча/защита от ботов или товар недоступен). "
             "Нужен residential IP или официальный API."
         )
 
@@ -778,6 +778,11 @@ def _digits_only(value) -> str | None:
     return digits or None
 
 
+def _is_ozon_product_url(url: str) -> bool:
+    """На карточку товара Ozon указывает путь /product/...; /search/ и /category/ — уже редирект."""
+    return "/product/" in urlparse(url).path
+
+
 def _parse_ozon_html(html_content: str, url: str) -> dict | None:
     """Достаёт данные товара из отрендеренной страницы Ozon.
 
@@ -899,6 +904,11 @@ async def _read_ozon_product(page, url: str) -> dict | None:
         return None
     await page.wait_for_timeout(1000)
     await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    if not _is_ozon_product_url(page.url):
+        log.warning("Ozon: карточка недоступна, редирект на %s", page.url)
+        raise ConnectionError(
+            "Ozon: товар недоступен или закончился (редирект на поиск/категорию)."
+        )
     if not await _wait_ozon_ready(page, product_page=True):
         return None
     await page.wait_for_timeout(1000)
@@ -939,6 +949,8 @@ async def _parse_ozon_cdp(url: str) -> dict | None:
             # Windows: use Edge as before
             result = await _parse_ozon_windows_cdp(url)
             return result
+    except ConnectionError:
+        raise
     except Exception as e:
         log.debug("Ozon CDP fetch failed for %s: %s", url, e)
         import traceback
@@ -1005,6 +1017,8 @@ async def _parse_ozon_linux_cdp(url: str) -> dict | None:
                 await context.route("**/*", _skip_heavy)
 
             return await _read_ozon_product(page, url)
+        except ConnectionError:
+            raise
         except Exception as e:
             log.debug("Ozon CDP fetch failed for %s: %s", url, e)
             import traceback
@@ -1456,6 +1470,8 @@ async def _parse_ozon_windows_cdp(url: str) -> dict | None:
             page = await context.new_page()
 
             return await _read_ozon_product(page, url)
+    except ConnectionError:
+        raise
     except Exception as e:
         log.debug("Ozon CDP fetch failed for %s: %s", url, e)
         import traceback

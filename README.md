@@ -11,6 +11,7 @@ Telegram-бот: ссылка → пост в канал (картинка + н�
 - `requirements.txt` — зависимости проекта (`python-telegram-bot`, `httpx`, `beautifulsoup4`, `playwright`, `aiofiles`); ставить через `pip install -r requirements.txt`
 - `allowed_domains.json` — белый список доменов для парсинга
 - `Dockerfile`, `docker-compose.yml`, `docker-entrypoint.sh`, `.env.example` — сборка и запуск в Docker (Chromium headed под Xvfb, прокси, постоянный профиль)
+- `docker_deploy.bat` — обновление кода, сборка образа и запуск контейнера одной кнопкой на Windows
 - [DEPLOY_DOCKER.md](DEPLOY_DOCKER.md) — подробно про облако/VPS, антибот Ozon и выбор прокси
 - `check_links.py` — локальная проверка парсеров по тестовым ссылкам (Ozon/WB/Яндекс/AliExpress), без запуска бота
 
@@ -88,6 +89,17 @@ docker compose exec gpc_bot python check_links.py
 git pull
 docker compose up -d --build
 ```
+
+### 5. Обновление одной кнопкой (Windows)
+
+Запустите `docker_deploy.bat` из корня проекта. Скрипт сам:
+
+1. сделает `git pull --ff-only`;
+2. соберёт образ (`docker compose build`);
+3. перезапустит контейнер (`docker compose up -d`);
+4. покажет статус и последние логи.
+
+Нужны Git и Docker Desktop; `.env` должен уже существовать (при его отсутствии скрипт создаст шаблон из `.env.example` и попросит заполнить). Если Docker Desktop не запущен, скрипт попробует запустить его сам.
 
 ### Важно
 
