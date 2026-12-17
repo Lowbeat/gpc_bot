@@ -231,5 +231,4 @@ config.py
 
 # Fly.io сгенерированные файлы
 fly.toml
-.dockerignore
 .github/workflows/fly-deploy.yml

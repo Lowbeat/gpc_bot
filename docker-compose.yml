@@ -1,29 +1,36 @@
-version: "3.8"
-
 services:
   gpc_bot:
     build: .
+    image: gpc_bot:latest
     container_name: gpc_bot
     restart: unless-stopped
+    init: true
     stop_grace_period: 60s
     environment:
-      - BOT_TOKEN=${BOT_TOKEN}
-      - CHAT_ID=${CHAT_ID}
-      - CHANNEL_ID=${CHANNEL_ID}
-      - KEEP_ALIVE_MIN=${KEEP_ALIVE_MIN:-0}
-      - PLAYWRIGHT_HEADLESS=true
-      - TZ=Europe/Moscow
-    deploy:
-      restart_policy:
-        condition: on-failure
-        delay: 30s
-        max_attempts: 3
-      replicas: 1
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      CHAT_ID: ${CHAT_ID:-}
+      CHANNEL_ID: ${CHANNEL_ID:-}
+      KEEP_ALIVE_MIN: ${KEEP_ALIVE_MIN:-0}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
+      MARKETPLACE_PROXY: ${MARKETPLACE_PROXY:-}
+      OZON_WINDOWS_COMPAT: ${OZON_WINDOWS_COMPAT:-1}
+      BLOCK_HEAVY_RESOURCES: ${BLOCK_HEAVY_RESOURCES:-1}
+      PROXY_IMAGES: ${PROXY_IMAGES:-0}
+      PLAYWRIGHT_HEADLESS: ${PLAYWRIGHT_HEADLESS:-false}
+      TZ: ${TZ:-Europe/Moscow}
+      BROWSER_TIMEZONE: ${BROWSER_TIMEZONE:-Europe/Moscow}
+      BROWSER_PROFILE_DIR: ${BROWSER_PROFILE_DIR:-/app/data/browser}
+      DEBUG: ${DEBUG:-0}
     volumes:
-      - ./Static content:/app/Static content:ro
-    networks:
-      - bot_net
+      - gpc_data:/app/data
+      - "./Static content:/app/Static content:ro"
+    # Chromium needs more than Docker's default 64 MB /dev/shm
+    shm_size: "1gb"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-networks:
-  bot_net:
-    driver: bridge
+volumes:
+  gpc_data:

@@ -25,11 +25,17 @@ cat > .env << 'EOF'
 BOT_TOKEN=1234567890:AAAA...
 CHAT_ID=-1003743298448
 CHANNEL_ID=-1004447835579
-KEEP_ALIVE_MIN=10
+KEEP_ALIVE_MIN=0
+PLAYWRIGHT_HEADLESS=false
+BROWSER_PROFILE_DIR=/app/data/browser
+OZON_WINDOWS_COMPAT=1
+# MARKETPLACE_PROXY=http://user:pass@host:port   # только если хост не на домашнем IP
 EOF
 ```
 
 > `.env` в `.gitignore` — секреты не уйдут в git. `config.py` не нужен.
+> Если Raspberry Pi стоит дома с обычным российским IP, `MARKETPLACE_PROXY`
+> не нужен. Если хост в датацентре — см. [DEPLOY_DOCKER.md](DEPLOY_DOCKER.md).
 
 ---
 
@@ -61,7 +67,9 @@ docker compose up -d --build  # пересоберёт только если е�
 | Параметр | Значение |
 |---|---|
 | **Память** | Pi 4 4 Гб: HA ~1.3 Гб + бот с Chromium ~0.3 Гб = **запас есть** |
-| **Образ** | `Dockerfile` использует `mcr.microsoft.com/playwright/python:v1.65.2-jammy-arm64` — нативный arm64, Chromium внутри для arm64 |
+| **Образ** | `Dockerfile` использует `mcr.microsoft.com/playwright/python:v1.65.2-jammy` — multi-arch (amd64 + arm64), подходит и для Pi, и для обычного x86 VPS |
+| **Браузер** | Chromium запускается headed под Xvfb (виртуальный дисплей), а не headless — это важно для антибота Ozon/WB |
+| **Прокси** | Для домашнего Pi не нужен. Для VPS/датацентра задайте `MARKETPLACE_PROXY` (резидентный РФ) в `.env` |
 | **Перезапуск** | `restart: unless-stopped` в compose переживёт ребут Pi |
 | **Сеть** | Исходящий трафик открыт, бот ходит в `api.telegram.org` и маркетплейсы |
 | **Секреты** | Только в `.env`. `config_runtime.py` читает env → `config.py` не нужен |

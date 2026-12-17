@@ -10,6 +10,9 @@ Telegram-бот: ссылка → пост в канал (картинка + н�
 - `whoami.py` — утилита: показывает `chat.id` чата/канала, где было сообщение
 - `requirements.txt` — зависимости проекта (`python-telegram-bot`, `httpx`, `beautifulsoup4`, `playwright`, `aiofiles`); ставить через `pip install -r requirements.txt`
 - `allowed_domains.json` — белый список доменов для парсинга
+- `Dockerfile`, `docker-compose.yml`, `docker-entrypoint.sh`, `.env.example` — сборка и запуск в Docker (Chromium headed под Xvfb, прокси, постоянный профиль)
+- [DEPLOY_DOCKER.md](DEPLOY_DOCKER.md) — подробно про облако/VPS, антибот Ozon и выбор прокси
+- `check_links.py` — локальная проверка парсеров по тестовым ссылкам (Ozon/WB/Яндекс/AliExpress), без запуска бота
 
 ## Быстрый старт локально
 ```bash
@@ -24,6 +27,78 @@ export CHAT_ID="-1003743298448"      # чат, откуда берём ссыл�
 export CHANNEL_ID="-1004447835579"   # канал, куда публикуем
 python bot.py
 ```
+
+## Запуск в Docker
+
+Нужен Docker Engine с плагином `docker compose`. Образ multi-arch (amd64 и arm64).
+
+### 1. Настройки
+
+```bash
+cp .env.example .env      # Windows PowerShell: Copy-Item .env.example .env
+```
+
+Обязательно заполнить в `.env`:
+
+| Переменная | Что указать |
+|---|---|
+| `BOT_TOKEN` | токен от `@BotFather` |
+| `CHAT_ID` | чат/группа, откуда берём ссылки (`-100...`) |
+| `CHANNEL_ID` | канал, куда публикуем (`-100...` или `@name`) |
+
+Для облачного VPS дополнительно:
+
+| Переменная | Что указать |
+|---|---|
+| `MARKETPLACE_PROXY` | российский резидентный/мобильный прокси со sticky-сессией — только для Ozon/WB/Яндекс/AliExpress |
+| `TELEGRAM_PROXY` | необязательно: прокси только для Telegram, если `api.telegram.org` недоступен с VPS |
+
+Остальное уже задано в `docker-compose.yml` и подходит по умолчанию:
+
+- `PLAYWRIGHT_HEADLESS=false` — Chromium запускается headed под Xvfb (антибот);
+- `OZON_WINDOWS_COMPAT=1` — Windows-идентичность для Ozon (можно попробовать `0`);
+- `BROWSER_PROFILE_DIR=/app/data/browser` — постоянный профиль Chromium;
+- `KEEP_ALIVE_MIN=0` — фоновый пинг Telegram на VPS не нужен;
+- `BLOCK_HEAVY_RESOURCES=1` — не грузить видео/шрифты, экономия трафика прокси.
+
+На домашнем сервере/ПК с домашним IP `MARKETPLACE_PROXY` оставьте пустым.
+
+### 2. Запуск
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+В логах должно появиться `Бот запущен как @...`. Остановить: `docker compose down`.
+
+### 3. Проверка
+
+```bash
+docker compose ps
+docker compose exec gpc_bot python check_links.py
+```
+
+Скрипт проверит Ozon, WB, Яндекс.Маркет и AliExpress внутри контейнера.
+У AliExpress данных не будет из-за капчи — это ожидаемо.
+
+### 4. Обновление
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+### Важно
+
+- **Один токен = один запущенный экземпляр.** Не держите одновременно
+  локальный `python bot.py` и Docker с одним `BOT_TOKEN`: Telegram вернёт
+  `409 Conflict` на `getUpdates`. Остановите один перед запуском другого.
+- **Docker не обходит антибот.** На домашнем IP всё работает; на датацентровом
+  VPS без российского резидентного прокси Ozon, скорее всего, будет отдавать
+  `403`/«Похоже, нет соединения». Подробности и выбор прокси —
+  в [DEPLOY_DOCKER.md](DEPLOY_DOCKER.md).
+- Для Docker `config.py` не нужен — настройки берутся из `.env` и окружения.
 
 ## Как это работает
 Бот постит **только когда его тегнут** (4 способа передать ссылку):
@@ -73,26 +148,34 @@ https://aliexpress.ru/item/1005013068124123.html Цена отличная, за
 Privacy Mode (`/setprivacy` → Disable) — иначе Telegram вообще не присылает
 ему обычные сообщения, и тег до бота не дойдёт.
 
-## Как работает парсинг Ozon (CDP + внутренний API)
-Ozon блокирует обычные HTTP-запросы (403/antibot). Бот использует **Edge CDP (Chrome DevTools Protocol)**:
-1. Запускает настоящий Edge с `--remote-debugging-port`
-2. Playwright подключается по CDP к работающему браузеру
+## Как работает парсинг Ozon (CDP + разбор страницы)
+Ozon блокирует обычные HTTP-запросы (403/antibot). На Windows бот использует
+**Edge CDP**, на Linux/Docker — Chromium через Playwright:
+1. Запускает настоящий Edge (Windows) или Chromium (Linux/Docker)
+2. Playwright подключается к браузеру
 3. Браузер проходит антибот-челлендж (2-3 сек «Похоже, нет соединения»)
-4. Через `page.evaluate(fetch(...))` бот вызывает **внутренний API Ozon** (`/api/composer-api.bx/page/json/v2`) с куками браузера
-5. Из JSON-ответа извлекаются `widgetStates`:
-   - `webProductHeading` → название товара
-   - `webPrice*` → цены: `cardPrice` (по карте), `price` (обычная), `originalPrice` (зачёркнутая)
-   - `webGallery` → картинки высокого качества (убираем `/c50/` для полноразмерного)
+4. Открывает карточку товара (короткие ссылки `ozon.ru/t/...` редиректятся внутри браузера)
+5. Данные извлекаются из **отрендеренной страницы**:
+   - JSON-LD `Product` → название, картинка, запасная цена;
+   - `data-state` у `state-webPrice-*` → `cardPrice` (по карте), `price` (обычная), `originalPrice` (зачёркнутая);
+   - `h1` / `og:title` / `og:image` — Fallback, если JSON-LD нет.
 6. Формат цены: `💰 Цена: 1382₽ (1489₽)` — как на WB
 
-Работает на чистом IP (без VPN/прокси). На «грязном» IP — fallback на Playwright (может не пройти).
+Раньше бот после прогрева вызывал внутренний API Ozon
+(`/api/composer-api.bx/page/json/v2`). По состоянию на декабрь 2026 этот
+эндпоинт отдаёт `403` со ссылкой на капчу даже при нормально открытой
+карточке, поэтому парсер переведён на чтение DOM/JSON-LD.
+
+Ozon чувствителен к IP: с датацентрового IP облака он отдаёт 403/antibot даже
+при корректных заголовках. На домашнем (резидентном российском) IP работает;
+для облака нужен резидентный прокси — см. [DEPLOY_DOCKER.md](DEPLOY_DOCKER.md).
 
 ## Backlog
 - [x] **WB парсинг** — название, картинка, цена (Playwright работает локально)
-- [x] **Ozon парсинг** — CDP + внутренний API: title, cardPrice/price/originalPrice, фулл-рез изображение. Работает на чистом IP.
+- [x] **Ozon парсинг** — CDP + разбор отрендеренной карточки (JSON-LD / data-state): title, cardPrice/price/originalPrice, фулл-рез изображение. Работает на домашнем IP.
 - [x] **Yandex Market парсинг** — JSON-LD (Product schema): title, price (card), image, link
 - [x] **AliExpress парсинг** — HTTP (og:tags / JSON-LD) работает частично; капча блокирует цены/название/картинку. Локальный логотип используется как фоллбек. В посту: 🛒 «Ссылка на товар: AliExpress» → кликабельная ссылка на товар. **Требуется комментарий** — без комментария бот не публикует пост и просит добавить его (защита от пустых постов).
-- [x] **Playwright интеграция** — headless Chromium для WB/Ozon (антибот обходится только браузером)
+- [x] **Playwright интеграция** — Chromium для WB/Ozon (в Docker — headed под Xvfb, с прокси и постоянным профилем)
 - [x] **Сборка сообщения** — пост в канал: картинка + заголовок + цена + ссылка + автор тега
 - [x] **Комментарий к посту** — текст после ссылки попадает в пост как цитата (`<blockquote>`)
 - [ ] **Среднерыночная цена** — получение и отображение средней цены по маркетплейсам

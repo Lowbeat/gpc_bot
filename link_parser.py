@@ -8,7 +8,7 @@ import os
 import re
 import socket
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit
 
 import aiofiles
 import httpx
@@ -57,6 +57,145 @@ WB_API_PARAMS = {
 }
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+# --- Deployment helpers (proxy / browser / platform) ---
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_proxy(raw: str | None) -> tuple[str, str | None, str | None] | None:
+    """Normalize a proxy env value to (server_url, username, password).
+
+    Supports `scheme://user:pass@host:port` and the common
+    `host:port:user:pass` form used by many proxy providers.
+    """
+    if not raw or not raw.strip():
+        return None
+    raw = raw.strip()
+    if "://" not in raw:
+        parts = raw.split(":")
+        if len(parts) == 4:
+            host, port, user, password = parts
+            return f"http://{host}:{port}", user, password
+        if len(parts) == 2:
+            return f"http://{raw}", None, None
+        return None
+
+    parsed = urlsplit(raw)
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    username = unquote(parsed.username) if parsed.username else None
+    password = unquote(parsed.password) if parsed.password else None
+    return f"{parsed.scheme}://{netloc}", username, password
+
+
+def _httpx_proxy_url() -> str | None:
+    """Proxy URL for marketplace HTTP requests (never used for Telegram)."""
+    raw = os.environ.get("MARKETPLACE_PROXY")
+    parsed = _parse_proxy(raw)
+    if parsed is None:
+        if raw and raw.strip():
+            log.warning("MARKETPLACE_PROXY is not a valid proxy URL")
+        return None
+    server, username, password = parsed
+    if not username:
+        return server
+    scheme, rest = server.split("://", 1)
+    auth = quote(username, safe="")
+    if password:
+        auth += ":" + quote(password, safe="")
+    return f"{scheme}://{auth}@{rest}"
+
+
+def _playwright_proxy() -> dict | None:
+    raw = os.environ.get("MARKETPLACE_PROXY")
+    parsed = _parse_proxy(raw)
+    if parsed is None:
+        if raw and raw.strip():
+            log.warning("MARKETPLACE_PROXY is not a valid proxy URL")
+        return None
+    server, username, password = parsed
+    proxy = {"server": server}
+    if username and server.startswith("socks"):
+        log.warning(
+            "Chromium does not support authenticated SOCKS5 proxies; "
+            "use an HTTP(S) proxy for MARKETPLACE_PROXY"
+        )
+    if username:
+        proxy["username"] = username
+        proxy["password"] = password or ""
+    return proxy
+
+
+def _browser_headless() -> bool:
+    """Headless is detectable; Docker runs a headed Chromium under Xvfb."""
+    return _env_flag("PLAYWRIGHT_HEADLESS", True)
+
+
+def _browser_timezone() -> str:
+    return os.environ.get("BROWSER_TIMEZONE", "Europe/Moscow") or "Europe/Moscow"
+
+
+async def _apply_windows_identity(context, page) -> None:
+    """Make Chromium on Linux consistently present itself as Windows Chrome.
+
+    A Windows User-Agent combined with Linux navigator.platform / UA-CH is a
+    mismatch; this overrides all three layers via CDP. Only enabled with
+    OZON_WINDOWS_COMPAT=1 (see DEPLOY_DOCKER.md).
+    """
+    try:
+        ua = await page.evaluate("navigator.userAgent")
+        m = re.search(r"(?:HeadlessChrome|Chrome)/([0-9.]+)", ua or "")
+        version = m.group(1) if m else "0.0.0.0"
+        major = version.split(".")[0]
+        win_ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+        cdp = await context.new_cdp_session(page)
+        await cdp.send(
+            "Emulation.setUserAgentOverride",
+            {
+                "userAgent": win_ua,
+                "acceptLanguage": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                "platform": "Win32",
+                "userAgentMetadata": {
+                    "brands": [
+                        {"brand": "Not_A Brand", "version": "24"},
+                        {"brand": "Chromium", "version": major},
+                        {"brand": "Google Chrome", "version": major},
+                    ],
+                    "fullVersionList": [
+                        {"brand": "Not_A Brand", "version": "24.0.0.0"},
+                        {"brand": "Chromium", "version": version},
+                        {"brand": "Google Chrome", "version": version},
+                    ],
+                    "platform": "Windows",
+                    "platformVersion": "10.0.0",
+                    "architecture": "x86",
+                    "model": "",
+                    "mobile": False,
+                    "bitness": "64",
+                    "wow64": False,
+                },
+            },
+        )
+        await context.add_init_script(
+            "Object.defineProperty(Navigator.prototype, 'platform', "
+            "{get: () => 'Win32'});"
+        )
+        log.debug("Ozon: Windows identity enabled (Chrome/%s)", major)
+    except Exception as e:
+        log.warning("Ozon: cannot enable Windows identity: %s", e)
+
 
 # --- Allowed domains config ---
 _ALLOWED_DOMAINS: set[str] | None = None
@@ -128,7 +267,11 @@ async def _fetch_wb_api(nm_id: str) -> dict | None:
     }
     for url in urls:
         try:
-            async with httpx.AsyncClient(headers=api_headers, timeout=httpx.Timeout(10.0)) as client:
+            async with httpx.AsyncClient(
+                headers=api_headers,
+                timeout=httpx.Timeout(10.0),
+                proxy=_httpx_proxy_url(),
+            ) as client:
                 resp = await client.get(url, params=params)
                 if resp.status_code in (403, 498):
                     log.debug("WB API %s returned %s", url, resp.status_code)
@@ -264,16 +407,19 @@ async def fetch_page(url: str) -> dict:
             # CDP failed (likely challenge/antibot)
             raise ConnectionError("Wildberries: защита от ботов (challenge/antibot). Нужен residential IP или официальный API.")
 
-    # Ozon: try CDP + internal API only (works on clean IP without proxy)
+    # Ozon: read the browser-rendered product page (direct HTTP is blocked)
     if "ozon.ru" in domain:
-        log.debug("Trying CDP + internal API for Ozon: %s", url)
+        log.debug("Trying browser-rendered page for Ozon: %s", url)
         # Pass URL directly to CDP - it handles short URLs by navigating in browser
         cdp_result = await _parse_ozon_cdp(url)
         if cdp_result and cdp_result.get("title"):
             cdp_result["description"] = f"Цена: {cdp_result['price']} ₽" if cdp_result.get("price") else None
             return cdp_result
-        # CDP failed - no Playwright fallback for Ozon (only Edge CDP works)
-        raise ConnectionError("Ozon: VPN/защита от ботов. Нужен residential IP или официальный API.")
+        # Browser failed (blocked/captcha) - no direct HTTP fallback for Ozon
+        raise ConnectionError(
+            "Ozon: не удалось открыть карточку (VPN/защита от ботов/капча). "
+            "Нужен residential IP или официальный API."
+        )
 
     # AliExpress: basic HTTP (og:tags) — skip Playwright due to captcha
     if "aliexpress.ru" in domain or "ali.click" in domain:
@@ -288,7 +434,10 @@ async def fetch_page(url: str) -> dict:
         else:
             request_headers = headers
         async with httpx.AsyncClient(
-            headers=request_headers, follow_redirects=True, timeout=httpx.Timeout(15.0)
+            headers=request_headers,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0),
+            proxy=_httpx_proxy_url(),
         ) as client:
             resp = await client.get(url)
             resp.raise_for_status()
@@ -371,7 +520,7 @@ async def download_image(image_url: str, max_bytes: int = 5_000_000) -> bytes | 
     """Скачивает картинку или читает локальный файл, возвращает bytes или None."""
     try:
         # Check if it's a local file path
-        if image_url.startswith(("D:/", "C:/", "/")) and not image_url.startswith("http"):
+        if not image_url.startswith(("http://", "https://")):
             path = Path(image_url)
             if path.exists() and path.is_file():
                 async with aiofiles.open(path, "rb") as f:
@@ -380,7 +529,10 @@ async def download_image(image_url: str, max_bytes: int = 5_000_000) -> bytes | 
         
         # Otherwise download via HTTP
         async with httpx.AsyncClient(
-            headers=HEADERS, follow_redirects=True, timeout=httpx.Timeout(15.0)
+            headers=HEADERS,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0),
+            proxy=_httpx_proxy_url() if _env_flag("PROXY_IMAGES", False) else None,
         ) as c:
             r = await c.get(image_url)
             r.raise_for_status()
@@ -417,12 +569,19 @@ async def _fetch_with_playwright(url: str, wait_selector: str | None = None, wai
                     "--disable-features=IsolateOrigins,site-per-process",
                 ]
             )
+            context_kwargs = {
+                "locale": "ru-RU",
+                "viewport": {"width": 1280, "height": 720},
+                "java_script_enabled": True,
+                "bypass_csp": True,
+                "timezone_id": _browser_timezone(),
+            }
+            proxy = _playwright_proxy()
+            if proxy:
+                context_kwargs["proxy"] = proxy
             context = await browser.new_context(
                 user_agent=HEADERS["User-Agent"],
-                locale="ru-RU",
-                viewport={"width": 1280, "height": 720},
-                java_script_enabled=True,
-                bypass_csp=True,
+                **context_kwargs,
             )
             await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
@@ -612,8 +771,152 @@ async def _parse_ozon_playwright(url: str) -> dict | None:
     return {"title": title, "price": price, "image": image, "link": url, "domain": "ozon.ru"}
 
 
+def _digits_only(value) -> str | None:
+    if value is None:
+        return None
+    digits = re.sub(r"[^\d]", "", str(value))
+    return digits or None
+
+
+def _parse_ozon_html(html_content: str, url: str) -> dict | None:
+    """Достаёт данные товара из отрендеренной страницы Ozon.
+
+    Старый внутренний API `composer-api.bx/page/json/v2` теперь отвечает 403
+    со ссылкой на капчу, даже когда сама карточка товара открывается. Нужные
+    поля (название, цена, картинка) при этом лежат в JSON-LD и в атрибутах
+    `data-state` у `state-webPrice-*`, поэтому читаем их прямо из DOM.
+    """
+    soup = BeautifulSoup(html_content, "html.parser")
+    title = None
+    image = None
+    jsonld_price = None
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        text = script.get_text()
+        if '"Product"' not in text:
+            continue
+        try:
+            data = json.loads(text)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("@type") != "Product":
+            continue
+        title = data.get("name") or title
+        img = data.get("image")
+        if isinstance(img, list):
+            img = img[0] if img else None
+        if isinstance(img, dict):
+            img = img.get("contentUrl") or img.get("url")
+        if isinstance(img, str) and _is_valid_image_url(img):
+            image = img
+        offers = data.get("offers")
+        if isinstance(offers, list):
+            offers = offers[0] if offers else None
+        if isinstance(offers, dict):
+            jsonld_price = offers.get("price") or offers.get("lowPrice")
+        if title:
+            break
+
+    if not title:
+        h1 = soup.select_one("h1")
+        if h1:
+            title = html.unescape(h1.get_text(" ", strip=True))
+    if not title:
+        title = _meta_content(soup, property="og:title")
+    if not title:
+        title_tag = soup.find("title")
+        if title_tag:
+            title = html.unescape(title_tag.get_text(strip=True))
+
+    if not image:
+        og_image = _meta_content(soup, property="og:image") or _meta_content(soup, name="og:image")
+        if og_image and _is_valid_image_url(_abs(og_image, url)):
+            image = _abs(og_image, url)
+    if image:
+        image = re.sub(r"/c\d+/", "/", image)
+
+    price = None
+    for el in soup.select("[id^='state-webPrice']"):
+        raw = el.get("data-state")
+        if not raw:
+            continue
+        try:
+            state = json.loads(html.unescape(raw))
+        except Exception:
+            continue
+        if not isinstance(state, dict):
+            continue
+        parts = []
+        for key in ("cardPrice", "price", "originalPrice"):
+            cleaned = _digits_only(state.get(key))
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
+        if parts:
+            price = f"{parts[0]} ({parts[1]})" if len(parts) >= 2 else parts[0]
+            break
+    if not price:
+        price = _digits_only(jsonld_price)
+
+    if not (title or price or image):
+        return None
+    return {"title": title, "price": price, "image": image, "link": url, "domain": "ozon.ru"}
+
+
+async def _wait_ozon_ready(page, product_page: bool, timeout_s: int = 40) -> bool:
+    title = ""
+    for _ in range(timeout_s):
+        try:
+            title = await page.title()
+            if "Captcha" in title:
+                log.warning("Ozon: captcha page: %r", title)
+                return False
+            challenge = any(
+                marker in title
+                for marker in ("нет соединения", "Antibot", "Доступ ограничен", "Доступ запрещен")
+            )
+            if not challenge:
+                if product_page:
+                    ready = await page.evaluate(
+                        "document.querySelectorAll(\"[data-widget='webPrice'], "
+                        "[id^='state-webPrice'], h1\").length"
+                    )
+                else:
+                    ready = await page.evaluate(
+                        "document.querySelectorAll('[id^=\"state-\"]').length"
+                    )
+                if ready:
+                    return True
+        except Exception:
+            pass
+        await page.wait_for_timeout(1000)
+    log.warning("Ozon: страница не готова (product=%s, title=%r)", product_page, title)
+    return False
+
+
+async def _read_ozon_product(page, url: str) -> dict | None:
+    await page.goto("https://www.ozon.ru", wait_until="domcontentloaded", timeout=30000)
+    if not await _wait_ozon_ready(page, product_page=False):
+        return None
+    await page.wait_for_timeout(1000)
+    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    if not await _wait_ozon_ready(page, product_page=True):
+        return None
+    await page.wait_for_timeout(1000)
+    html_content = await page.content()
+    result = _parse_ozon_html(html_content, url)
+    if result:
+        log.debug(
+            "Ozon: parsed title=%r price=%r",
+            result.get("title"),
+            result.get("price"),
+        )
+    else:
+        log.warning("Ozon: страница открылась, но данные товара не найдены (%s)", page.url)
+    return result
+
+
 async def _parse_ozon_cdp(url: str) -> dict | None:
-    """Парсит Ozon через Playwright CDP + внутренний API (обходит антибот)."""
+    """Парсит Ozon через Playwright CDP и отрендеренную страницу товара."""
     # First check if playwright is available
     try:
         from playwright.async_api import async_playwright
@@ -621,19 +924,15 @@ async def _parse_ozon_cdp(url: str) -> dict | None:
         log.warning("Playwright not installed, skipping CDP fetch")
         return None
 
-    import asyncio
     import platform
-    import re
     
-    # Detect platform
-    is_arm64_linux = platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64")
-    
-    # Edge process for Windows (needs cleanup in finally)
-    edge_proc = None
+    # Playwright's bundled Chromium works on any non-Windows host
+    # (Linux x86_64 in Docker/VPS included). Only Windows uses Edge CDP.
+    is_windows = platform.system() == "Windows"
     
     try:
-        if is_arm64_linux:
-            # Linux ARM64: use Playwright's built-in Chromium with CDP
+        if not is_windows:
+            # Linux/macOS: use Playwright's bundled Chromium with CDP
             result = await _parse_ozon_linux_cdp(url)
             return result
         else:
@@ -645,247 +944,83 @@ async def _parse_ozon_cdp(url: str) -> dict | None:
         import traceback
         traceback.print_exc()
         return None
-    finally:
-        # Cleanup Edge process on Windows
-        if edge_proc is not None:
-            try:
-                edge_proc.terminate()
-            except Exception:
-                pass
 
 
 async def _parse_ozon_linux_cdp(url: str) -> dict | None:
-    """Парсит Ozon на Linux ARM64 через Playwright Chromium CDP."""
+    """Парсит Ozon на Linux (Docker/VPS/HAOS) через Playwright Chromium CDP."""
     from playwright.async_api import async_playwright
-    import json
-    
+
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-web-security",
-                "--disable-features=IsolateOrigins,site-per-process",
-            ]
-        )
+        browser = None
+        context = None
         try:
-            context = await browser.new_context(
-                user_agent=HEADERS["User-Agent"],
-                locale="ru-RU",
-                viewport={"width": 1280, "height": 720},
-                java_script_enabled=True,
-                bypass_csp=True,
-            )
-            await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-            
-            page = await context.new_page()
-            
-            # Go to main page to establish session
-            await page.goto("https://www.ozon.ru", wait_until="domcontentloaded", timeout=30000)
-            # Wait for challenge to pass
-            for i in range(40):
-                title = await page.title()
-                if "Captcha" in title:
-                    print(f"DEBUG: Captcha detected at attempt {i+1}")
-                    break
-                if "нет соединения" in title:
-                    print(f"DEBUG: Challenge page at attempt {i+1}")
-                    break
-                ready = await page.evaluate("document.querySelectorAll('[id^=\"state-\"]').length")
-                if ready and "Antibot" not in title:
-                    print(f"DEBUG: Challenge passed at attempt {i+1}")
-                    break
-                await page.wait_for_timeout(1000)
+            launch_kwargs = {
+                "headless": _browser_headless(),
+                "args": [
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--mute-audio",
+                ],
+            }
+            proxy = _playwright_proxy()
+            if proxy:
+                launch_kwargs["proxy"] = proxy
+            context_kwargs = {
+                "locale": "ru-RU",
+                "timezone_id": _browser_timezone(),
+                "viewport": {"width": 1280, "height": 800},
+            }
+
+            # Keep cookies/challenge state between requests when a volume is mounted.
+            profile_root = os.environ.get("BROWSER_PROFILE_DIR", "").strip()
+            if profile_root:
+                profile_dir = os.path.join(profile_root, "ozon")
+                os.makedirs(profile_dir, exist_ok=True)
+                context = await p.chromium.launch_persistent_context(
+                    user_data_dir=profile_dir, **launch_kwargs, **context_kwargs
+                )
+                log.debug("Ozon: persistent profile %s", profile_dir)
             else:
-                print("DEBUG: Challenge timeout")
-            
-            await page.wait_for_timeout(3000)
-            
-            # Extract product ID from URL (handle short URLs by navigating in browser)
-            product_id = None
-            final_url = url
-            
-            # First try to extract from full product URL - match product ID at end of path
-            # Pattern: /product/...-<id>/ or /product/...-<id>? or /product/<id>/
-            m = re.search(r"/product/.*[-_](\d+)(?:/|\?)", final_url)
-            if m:
-                product_id = m.group(1)
-            else:
-                # Fallback: try to find any numeric ID at end of path
-                m = re.search(r"/(\d+)(?:/|\?)", final_url)
-                if m:
-                    product_id = m.group(1)
-            
-            # If no product_id found and it's a short URL (ozon.ru/t/...), navigate in browser
-            if not product_id and "/t/" in url:
-                log.debug("Navigating to short URL in browser to resolve: %s", url)
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                # Wait for redirect to complete and challenge to pass on product page
-                for i in range(20):
-                    await page.wait_for_timeout(1000)
-                    title = await page.title()
-                    if "Captcha" in title or "нет соединения" in title:
-                        log.debug("Challenge on product page at attempt %d", i+1)
-                        continue
-                    break
-                await page.wait_for_timeout(3000)
-                final_url = page.url
-                log.debug("Resolved short URL in browser: %s -> %s", url, final_url)
-                # Extract product ID from resolved URL
-                m = re.search(r"/product/.*[-_](\d+)(?:/|\?)", final_url)
-                if m:
-                    product_id = m.group(1)
-                else:
-                    m = re.search(r"/(\d+)(?:/|\?)", final_url)
-                    if m:
-                        product_id = m.group(1)
-            
-            if not product_id:
-                log.debug("Could not extract product ID from URL: %s", url)
-                await browser.close()
-                return None
-            
-            # Call internal API using the product ID
-            api_url = f"https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=%2Fproduct%2F{product_id}%2F"
-            log.debug("Calling Ozon API: %s", api_url)
-            fetch_js = (
-                "async ({url}) => {"
-                "const res = await fetch(url, {"
-                "method: 'GET',"
-                "credentials: 'include',"
-                "headers: {'Accept': 'application/json', 'Content-Type': 'application/json'}"
-                "});"
-                "let json = null;"
-                "try { json = await res.json(); } catch (e) {}"
-                "return {status: res.status, url: res.url, json};"
-                "}"
-            )
-            result = await page.evaluate(fetch_js, {"url": f"https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=%2Fproduct%2F{product_id}%2F"})
-            
-            print(f"DEBUG: API status={result['status']}, has_json={bool(result['json'])}")
-            
-            await browser.close()
-            
-            if result["status"] != 200 or not result["json"]:
-                log.debug("Ozon CDP API failed: status=%s", result["status"])
-                return None
-            
-            # Parse widgetStates
-            widget_states = result["json"].get("widgetStates", {})
-            print(f"DEBUG: widget_states count={len(widget_states)}")
-            
-            # Title from webProductHeading
-            title = None
-            for key, value in widget_states.items():
-                if key.startswith("webProductHeading"):
+                browser = await p.chromium.launch(**launch_kwargs)
+                context = await browser.new_context(**context_kwargs)
+
+            page = context.pages[0] if context.pages else await context.new_page()
+
+            if _env_flag("OZON_WINDOWS_COMPAT", False):
+                await _apply_windows_identity(context, page)
+
+            if _env_flag("BLOCK_HEAVY_RESOURCES", True):
+                async def _skip_heavy(route):
                     try:
-                        data = json.loads(value)
-                        title = data.get("title")
-                        if title:
-                            break
+                        if route.request.resource_type in ("media", "font"):
+                            await route.abort()
+                        else:
+                            await route.continue_()
                     except Exception:
                         pass
 
-            # Price from webPrice (and variants like webPriceDecreasedCompact)
-            card_price = None
-            regular_price = None
-            original_price = None
-            # Collect all webPrice widgets, prefer the one with actual price data
-            webprice_widgets = []
-            for key, value in widget_states.items():
-                if key.startswith("webPrice"):
-                    try:
-                        data = json.loads(value)
-                        webprice_widgets.append((key, data))
-                    except Exception:
-                        pass
+                await context.route("**/*", _skip_heavy)
 
-            # First, try to find a widget with actual numeric prices
-            numeric_price_widget = None
-            for key, data in webprice_widgets:
-                card_price = data.get("cardPrice")
-                regular_price = data.get("price")
-                original_price = data.get("originalPrice")
-                # Check if this widget has actual numeric prices
-                has_numeric_price = any(v for v in [card_price, regular_price, original_price] if v and any(c.isdigit() for c in str(v)))
-                if has_numeric_price:
-                    numeric_price_widget = (key, data, card_price, regular_price, original_price)
-                    break
-
-            # If no widget with numeric prices, fall back to first widget (might have textRs only)
-            if numeric_price_widget is None and webprice_widgets:
-                key, data = webprice_widgets[0]
-                card_price = data.get("cardPrice")
-                regular_price = data.get("price")
-                original_price = data.get("originalPrice")
-                text_rs = data.get("textRs", [])
-                if card_price is None and text_rs and isinstance(text_rs, list):
-                    card_price = text_rs[0].get("content")
-            else:
-                key, data, card_price, regular_price, original_price = numeric_price_widget
-
-            # Format price: "cardPrice (regularPrice)" like WB
-            price_parts = []
-            if card_price:
-                card_clean = re.sub(r"[^\d]", "", card_price)
-                price_parts.append(card_clean)
-            if regular_price and regular_price != card_price:
-                reg_clean = re.sub(r"[^\d]", "", regular_price)
-                price_parts.append(reg_clean)
-            # Skip original_price unless it's different from regular
-            if original_price and original_price != regular_price:
-                orig_clean = re.sub(r"[^\d]", "", original_price)
-                price_parts.append(orig_clean)
-            if len(price_parts) >= 2:
-                price = f"{price_parts[0]} ({price_parts[1]})"
-            elif len(price_parts) == 1:
-                price = price_parts[0]
-            else:
-                price = None
-
-            # Image from webGallery (higher quality) or webStickyProducts/webPdpGrid
-            image = None
-            for key, value in widget_states.items():
-                if key.startswith("webGallery"):
-                    try:
-                        data = json.loads(value)
-                        # Get first image from gallery (highest quality)
-                        images = data.get("images", [])
-                        if images:
-                            img_url = images[0].get("src") or images[0].get("imageUrl") or images[0].get("url")
-                            if img_url and img_url.startswith("http"):
-                                # Remove size constraints like /c50/ for higher quality (like WB /orig/)
-                                image = re.sub(r"/c\d+/", "/", img_url)
-                                break
-                    except Exception:
-                        pass
-
-            # Fallback to webStickyProducts or webPdpGrid
-            if not image:
-                for key, value in widget_states.items():
-                    if key.startswith("webStickyProducts") or key.startswith("webPdpGrid"):
-                        try:
-                            data = json.loads(value)
-                            img_url = data.get("coverImageUrl") or data.get("imageUrl") or data.get("image")
-                            if img_url and img_url.startswith("http"):
-                                # Remove size constraints
-                                image = re.sub(r"/c\d+/", "/", img_url)
-                                break
-                        except Exception:
-                            pass
-
-            # Fallback to og:image
-            if not image:
-                pass
-
-            return {"title": title, "price": price, "image": image, "link": url, "domain": "ozon.ru"}
+            return await _read_ozon_product(page, url)
         except Exception as e:
             log.debug("Ozon CDP fetch failed for %s: %s", url, e)
             import traceback
             traceback.print_exc()
             return None
+        finally:
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
 
 
@@ -901,15 +1036,15 @@ async def _parse_wb_cdp(url: str) -> dict | None:
     import platform
     import re
 
-    # Detect platform
-    is_arm64_linux = platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64")
+    # Playwright's bundled Chromium works on any non-Windows host.
+    is_windows = platform.system() == "Windows"
 
     # Edge process for Windows (needs cleanup in finally)
     edge_proc = None
 
     try:
-        if is_arm64_linux:
-            # Linux ARM64: use Playwright's built-in Chromium with CDP
+        if not is_windows:
+            # Linux/macOS: use Playwright's bundled Chromium with CDP
             result = await _parse_wb_linux_cdp(url)
             return result
         else:
@@ -931,33 +1066,37 @@ async def _parse_wb_cdp(url: str) -> dict | None:
 
 
 async def _parse_wb_linux_cdp(url: str) -> dict | None:
-    """Парсит WB на Linux ARM64 через Playwright Chromium CDP."""
+    """Парсит WB на Linux (Docker/VPS/HAOS) через Playwright Chromium CDP."""
     from playwright.async_api import async_playwright
     from bs4 import BeautifulSoup
     import html
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-web-security",
-                "--disable-features=IsolateOrigins,site-per-process",
-            ]
-        )
+        browser = None
+        context = None
         try:
+            launch_kwargs = {
+                "headless": _browser_headless(),
+                "args": [
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--mute-audio",
+                ],
+            }
+            proxy = _playwright_proxy()
+            if proxy:
+                launch_kwargs["proxy"] = proxy
+            browser = await p.chromium.launch(**launch_kwargs)
             context = await browser.new_context(
-                user_agent=HEADERS["User-Agent"],
                 locale="ru-RU",
-                viewport={"width": 1280, "height": 720},
-                java_script_enabled=True,
-                bypass_csp=True,
+                timezone_id=_browser_timezone(),
+                viewport={"width": 1280, "height": 800},
             )
-            await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-            page = await context.new_page()
+            page = context.pages[0] if context.pages else await context.new_page()
 
             # Go directly to product page - challenge happens there anyway
             await page.goto(url, wait_until="domcontentloaded", timeout=20000)
@@ -1015,7 +1154,6 @@ async def _parse_wb_linux_cdp(url: str) -> dict | None:
 
             html_content = await page.content()
             print(f"DEBUG WB: Got HTML length: {len(html_content)}")
-            await browser.close()
 
             return _parse_wb_html(html_content, url)
 
@@ -1024,6 +1162,17 @@ async def _parse_wb_linux_cdp(url: str) -> dict | None:
             import traceback
             traceback.print_exc()
             return None
+        finally:
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
 
 async def _parse_wb_windows_cdp(url: str) -> dict | None:
@@ -1249,7 +1398,10 @@ async def _parse_wb_html_fast(url: str) -> dict | None:
     """Быстрый парсинг WB через HTTP + BeautifulSoup (без Playwright)."""
     try:
         async with httpx.AsyncClient(
-            headers=HEADERS, follow_redirects=True, timeout=httpx.Timeout(15.0)
+            headers=HEADERS,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0),
+            proxy=_httpx_proxy_url(),
         ) as client:
             resp = await client.get(url)
             resp.raise_for_status()
@@ -1266,7 +1418,6 @@ async def _parse_ozon_windows_cdp(url: str) -> dict | None:
     import asyncio
     import os
     import tempfile, socket, subprocess
-    import json
     from playwright.async_api import async_playwright
     
     edge_paths = [
@@ -1304,204 +1455,7 @@ async def _parse_ozon_windows_cdp(url: str) -> dict | None:
             context = browser.contexts[0]
             page = await context.new_page()
 
-            # Go to main page to establish session
-            await page.goto("https://www.ozon.ru", wait_until="domcontentloaded", timeout=30000)
-            # Wait for challenge to pass (like Ozon article suggests: 2-3 sec, but give more time)
-            for i in range(40):
-                title = await page.title()
-                if "Captcha" in title:
-                    print(f"DEBUG: Captcha detected at attempt {i+1}")
-                    break
-                if "нет соединения" in title:
-                    print(f"DEBUG: Challenge page at attempt {i+1}")
-                    break
-                ready = await page.evaluate("document.querySelectorAll('[id^=\"state-\"]').length")
-                if ready and "Antibot" not in title:
-                    print(f"DEBUG: Challenge passed at attempt {i+1}")
-                    break
-                await page.wait_for_timeout(1000)
-            else:
-                print("DEBUG: Challenge timeout")
-
-            await page.wait_for_timeout(3000)
-
-            # Extract product ID from URL (handle short URLs by navigating in browser)
-            product_id = None
-            final_url = url
-            
-            # First try to extract from full product URL - match product ID at end of path
-            # Pattern: /product/...-<id>/ or /product/...-<id>? or /product/<id>/
-            m = re.search(r"/product/.*[-_](\d+)(?:/|\?)", final_url)
-            if m:
-                product_id = m.group(1)
-            else:
-                # Fallback: try to find any numeric ID at end of path
-                m = re.search(r"/(\d+)(?:/|\?)", final_url)
-                if m:
-                    product_id = m.group(1)
-            
-            # If no product_id found and it's a short URL (ozon.ru/t/...), navigate in browser
-            if not product_id and "/t/" in url:
-                log.debug("Navigating to short URL in browser to resolve: %s", url)
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                # Wait for redirect to complete and challenge to pass on product page
-                for i in range(20):
-                    await page.wait_for_timeout(1000)
-                    title = await page.title()
-                    if "Captcha" in title or "нет соединения" in title:
-                        log.debug("Challenge on product page at attempt %d", i+1)
-                        continue
-                    break
-                await page.wait_for_timeout(3000)
-                final_url = page.url
-                log.debug("Resolved short URL in browser: %s -> %s", url, final_url)
-                # Extract product ID from resolved URL
-                m = re.search(r"/product/.*[-_](\d+)(?:/|\?)", final_url)
-                if m:
-                    product_id = m.group(1)
-                else:
-                    m = re.search(r"/(\d+)(?:/|\?)", final_url)
-                    if m:
-                        product_id = m.group(1)
-            
-            if not product_id:
-                log.debug("Could not extract product ID from URL: %s", url)
-                await browser.close()
-                return None
-
-            # Call internal API using the product ID
-            api_url = f"https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=%2Fproduct%2F{product_id}%2F"
-            fetch_js = (
-                "async ({url}) => {"
-                "const res = await fetch(url, {"
-                "method: 'GET',"
-                "credentials: 'include',"
-                "headers: {'Accept': 'application/json', 'Content-Type': 'application/json'}"
-                "});"
-                "let json = null;"
-                "try { json = await res.json(); } catch (e) {}"
-                "return {status: res.status, url: res.url, json};"
-                "}"
-            )
-            result = await page.evaluate(fetch_js, {"url": f"https://www.ozon.ru/api/composer-api.bx/page/json/v2?url=%2Fproduct%2F{product_id}%2F"})
-            
-            print(f"DEBUG: API status={result['status']}, has_json={bool(result['json'])}")
-            
-            await browser.close()
-            
-            if result["status"] != 200 or not result["json"]:
-                log.debug("Ozon CDP API failed: status=%s", result["status"])
-                return None
-
-            # Parse widgetStates
-            widget_states = result["json"].get("widgetStates", {})
-            print(f"DEBUG: widget_states count={len(widget_states)}")
-
-            # Title
-            title = None
-            for key, value in widget_states.items():
-                if key.startswith("webProductHeading"):
-                    try:
-                        data = json.loads(value)
-                        title = data.get("title")
-                        if title:
-                            break
-                    except Exception:
-                        pass
-
-            # Price from webPrice (and variants like webPriceDecreasedCompact)
-            card_price = None
-            regular_price = None
-            original_price = None
-            # Collect all webPrice widgets, prefer the one with actual price data
-            webprice_widgets = []
-            for key, value in widget_states.items():
-                if key.startswith("webPrice"):
-                    try:
-                        data = json.loads(value)
-                        webprice_widgets.append((key, data))
-                    except Exception:
-                        pass
-
-            # First, try to find a widget with actual numeric prices
-            numeric_price_widget = None
-            for key, data in webprice_widgets:
-                card_price = data.get("cardPrice")
-                regular_price = data.get("price")
-                original_price = data.get("originalPrice")
-                # Check if this widget has actual numeric prices
-                has_numeric_price = any(v for v in [card_price, regular_price, original_price] if v and any(c.isdigit() for c in str(v)))
-                if has_numeric_price:
-                    numeric_price_widget = (key, data, card_price, regular_price, original_price)
-                    break
-
-            # If no widget with numeric prices, fall back to first widget (might have textRs only)
-            if numeric_price_widget is None and webprice_widgets:
-                key, data = webprice_widgets[0]
-                card_price = data.get("cardPrice")
-                regular_price = data.get("price")
-                original_price = data.get("originalPrice")
-                text_rs = data.get("textRs", [])
-                if card_price is None and text_rs and isinstance(text_rs, list):
-                    card_price = text_rs[0].get("content")
-            else:
-                key, data, card_price, regular_price, original_price = numeric_price_widget
-
-            # Format price: "cardPrice (regularPrice)" like WB
-            price_parts = []
-            if card_price:
-                card_clean = re.sub(r"[^\d]", "", card_price)
-                price_parts.append(card_clean)
-            if regular_price and regular_price != card_price:
-                reg_clean = re.sub(r"[^\d]", "", regular_price)
-                price_parts.append(reg_clean)
-            # Skip original_price unless it's different from regular
-            if original_price and original_price != regular_price:
-                orig_clean = re.sub(r"[^\d]", "", original_price)
-                price_parts.append(orig_clean)
-            if len(price_parts) >= 2:
-                price = f"{price_parts[0]} ({price_parts[1]})"
-            elif len(price_parts) == 1:
-                price = price_parts[0]
-            else:
-                price = None
-
-            # Image from webGallery (higher quality) or webStickyProducts/webPdpGrid
-            image = None
-            for key, value in widget_states.items():
-                if key.startswith("webGallery"):
-                    try:
-                        data = json.loads(value)
-                        # Get first image from gallery (highest quality)
-                        images = data.get("images", [])
-                        if images:
-                            img_url = images[0].get("src") or images[0].get("imageUrl") or images[0].get("url")
-                            if img_url and img_url.startswith("http"):
-                                # Remove size constraints like /c50/ for higher quality (like WB /orig/)
-                                image = re.sub(r"/c\d+/", "/", img_url)
-                                break
-                    except Exception:
-                        pass
-
-            # Fallback to webStickyProducts or webPdpGrid
-            if not image:
-                for key, value in widget_states.items():
-                    if key.startswith("webStickyProducts") or key.startswith("webPdpGrid"):
-                        try:
-                            data = json.loads(value)
-                            img_url = data.get("coverImageUrl") or data.get("imageUrl") or data.get("image")
-                            if img_url and img_url.startswith("http"):
-                                # Remove size constraints
-                                image = re.sub(r"/c\d+/", "/", img_url)
-                                break
-                        except Exception:
-                            pass
-
-            # Fallback to og:image
-            if not image:
-                pass
-
-            return {"title": title, "price": price, "image": image, "link": url, "domain": "ozon.ru"}
+            return await _read_ozon_product(page, url)
     except Exception as e:
         log.debug("Ozon CDP fetch failed for %s: %s", url, e)
         import traceback
