@@ -1157,7 +1157,7 @@ async def _parse_wb_linux_cdp(url: str) -> dict | None:
             for i in range(40):
                 try:
                     title = await page.title()
-                    ready = await page.evaluate('document.querySelectorAll("[class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
+                    ready = await page.evaluate('document.querySelectorAll("[class*=\"productTitle\"], h1[class*=\"title\"], h1, [data-testid=\"product-price\"], [class*=\"price\"] [class*=\"current\"], [class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
                     if ready or (product_id and product_id in title):
                         print(f"DEBUG WB: Product elements ready at attempt {i+1}")
                         break
@@ -1281,7 +1281,7 @@ async def _parse_wb_windows_cdp(url: str) -> dict | None:
             for i in range(40):
                 try:
                     title = await page.title()
-                    ready = await page.evaluate('document.querySelectorAll("[class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
+                    ready = await page.evaluate('document.querySelectorAll("[class*=\"productTitle\"], h1[class*=\"title\"], h1, [data-testid=\"product-price\"], [class*=\"price\"] [class*=\"current\"], [class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
                     if ready or (product_id and product_id in title):
                         print(f"DEBUG WB: Product elements ready at attempt {i+1}")
                         break
