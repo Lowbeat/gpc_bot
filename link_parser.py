@@ -1158,7 +1158,13 @@ async def _parse_wb_linux_cdp(url: str) -> dict | None:
                 try:
                     title = await page.title()
                     ready = await page.evaluate('document.querySelectorAll("[class*=\"productTitle\"], h1[class*=\"title\"], h1, [data-testid=\"product-price\"], [class*=\"price\"] [class*=\"current\"], [class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
-                    if ready or (product_id and product_id in title):
+                    body_ready = False
+                    if product_id:
+                        body_ready = await page.evaluate(
+                            "(pid) => (document.body ? document.body.innerText : '').includes(pid)",
+                            product_id,
+                        )
+                    if ready or body_ready or (product_id and product_id in title):
                         print(f"DEBUG WB: Product elements ready at attempt {i+1}")
                         break
                 except Exception:
@@ -1282,7 +1288,13 @@ async def _parse_wb_windows_cdp(url: str) -> dict | None:
                 try:
                     title = await page.title()
                     ready = await page.evaluate('document.querySelectorAll("[class*=\"productTitle\"], h1[class*=\"title\"], h1, [data-testid=\"product-price\"], [class*=\"price\"] [class*=\"current\"], [class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
-                    if ready or (product_id and product_id in title):
+                    body_ready = False
+                    if product_id:
+                        body_ready = await page.evaluate(
+                            "(pid) => (document.body ? document.body.innerText : '').includes(pid)",
+                            product_id,
+                        )
+                    if ready or body_ready or (product_id and product_id in title):
                         print(f"DEBUG WB: Product elements ready at attempt {i+1}")
                         break
                 except Exception:
