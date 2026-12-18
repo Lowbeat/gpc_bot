@@ -24,6 +24,7 @@ from link_parser import HEADERS, download_image
 
 import config_runtime as config
 from link_parser import extract_url, fetch_page, is_domain_allowed, _load_allowed_domains
+from access import is_user_allowed
 
 # Force IPv4 for Telegram API (Fly.io IPv6 routing issues)
 _orig_getaddrinfo = socket.getaddrinfo
@@ -71,6 +72,10 @@ log = logging.getLogger("bot")
 BOT_USERNAME = None
 PROJECT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = Path(os.environ.get("STATIC_DIR") or (PROJECT_DIR / "Static content"))
+ACCESS_DENIED_TEXT = (
+    "⛔ Доступ ограничен: пользоваться ботом могут только участники "
+    "канала/чата, куда публикуются посты."
+)
 
 
 def escape(s: str) -> str:
@@ -231,6 +236,13 @@ async def info_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg:
+        return
+
+    user = msg.from_user
+    if not user or user.is_bot:
+        return
+    if not await is_user_allowed(context.bot, config.CHANNEL_ID, user.id):
+        await msg.reply_text(ACCESS_DENIED_TEXT, reply_to_message_id=msg.message_id)
         return
 
     text_parts = [msg.text or "", msg.caption or ""]

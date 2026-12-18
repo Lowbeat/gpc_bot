@@ -1,5 +1,9 @@
 """Unit tests for link_parser and bot functions."""
+import asyncio
+from types import SimpleNamespace
+
 import pytest
+from access import _cache, chat_member_allowed, is_user_allowed
 from link_parser import (
     extract_url,
     is_domain_allowed,
@@ -168,6 +172,34 @@ def test_is_ozon_product_url():
         "https://www.ozon.ru/search/?text=Холст&product_id=6114965509"
     ) is False
     assert _is_ozon_product_url("https://www.ozon.ru/category/holst/") is False
+
+
+def test_chat_member_allowed_statuses():
+    assert chat_member_allowed(SimpleNamespace(status="creator")) is True
+    assert chat_member_allowed(SimpleNamespace(status="administrator")) is True
+    assert chat_member_allowed(SimpleNamespace(status="member")) is True
+    assert chat_member_allowed(SimpleNamespace(status="restricted", is_member=True)) is True
+    assert chat_member_allowed(SimpleNamespace(status="restricted", is_member=False)) is False
+    assert chat_member_allowed(SimpleNamespace(status="left")) is False
+    assert chat_member_allowed(SimpleNamespace(status="kicked")) is False
+
+
+def test_is_user_allowed_caches_result(monkeypatch):
+    class FakeBot:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_chat_member(self, chat_id, user_id):
+            self.calls += 1
+            return SimpleNamespace(status="member")
+
+    _cache.clear()
+    monkeypatch.setenv("ACCESS_CACHE_TTL", "300")
+    bot = FakeBot()
+    assert asyncio.run(is_user_allowed(bot, -1001234567890, 42)) is True
+    assert asyncio.run(is_user_allowed(bot, -1001234567890, 42)) is True
+    assert bot.calls == 1
+    _cache.clear()
 
 
 if __name__ == "__main__":
