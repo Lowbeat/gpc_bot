@@ -1151,8 +1151,8 @@ async def _parse_wb_linux_cdp(url: str) -> dict | None:
                 print("DEBUG WB: Challenge timeout, continuing anyway")
                 challenge_passed = True  # Continue anyway
 
-            # Then wait for product elements (up to 5s - data usually ready after challenge)
-            for i in range(5):
+            # WB on ARM/Pi can render the product after 10+ seconds; wait longer.
+            for i in range(40):
                 try:
                     ready = await page.evaluate('document.querySelectorAll("[class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
                     if ready:
@@ -1272,8 +1272,8 @@ async def _parse_wb_windows_cdp(url: str) -> dict | None:
                 print("DEBUG WB: Challenge timeout, continuing anyway")
                 challenge_passed = True  # Continue anyway
 
-            # Then wait for product elements (up to 5s - data usually ready after challenge)
-            for i in range(5):
+            # WB on ARM/Pi can render the product after 10+ seconds; wait longer.
+            for i in range(40):
                 try:
                     ready = await page.evaluate('document.querySelectorAll("[class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
                     if ready:
