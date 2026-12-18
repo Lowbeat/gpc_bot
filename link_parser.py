@@ -1152,10 +1152,13 @@ async def _parse_wb_linux_cdp(url: str) -> dict | None:
                 challenge_passed = True  # Continue anyway
 
             # WB on ARM/Pi can render the product after 10+ seconds; wait longer.
+            m = re.search(r"/catalog/(\d+)", url)
+            product_id = m.group(1) if m else None
             for i in range(40):
                 try:
+                    title = await page.title()
                     ready = await page.evaluate('document.querySelectorAll("[class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
-                    if ready:
+                    if ready or (product_id and product_id in title):
                         print(f"DEBUG WB: Product elements ready at attempt {i+1}")
                         break
                 except Exception:
@@ -1273,10 +1276,13 @@ async def _parse_wb_windows_cdp(url: str) -> dict | None:
                 challenge_passed = True  # Continue anyway
 
             # WB on ARM/Pi can render the product after 10+ seconds; wait longer.
+            m = re.search(r"/catalog/(\d+)", url)
+            product_id = m.group(1) if m else None
             for i in range(40):
                 try:
+                    title = await page.title()
                     ready = await page.evaluate('document.querySelectorAll("[class*=\"productLinePriceWallet\"], [class*=\"productLinePriceNow\"], [data-auto=\"price\"], [data-testid=\"product-price-wallet\"], [data-testid=\"product-price-final\"]").length')
-                    if ready:
+                    if ready or (product_id and product_id in title):
                         print(f"DEBUG WB: Product elements ready at attempt {i+1}")
                         break
                 except Exception:
